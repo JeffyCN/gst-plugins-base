@@ -1048,19 +1048,21 @@ gst_xv_touchdevice_free (GstXvTouchDevice * device)
 #endif
 
 GstXWindow *
-gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height,
-    gboolean decorations)
+gst_xvcontext_create_xwindow (GstXvContext * context, gint x, gint y,
+    gint width, gint height, gboolean position, gboolean decorations)
 {
   GstXWindow *window;
   Atom wm_delete;
   Atom hints_atom = None;
+  XSizeHints hints;
 
   g_return_val_if_fail (GST_IS_XVCONTEXT (context), NULL);
 
   window = g_new0 (GstXWindow, 1);
 
   window->context = gst_xvcontext_ref (context);
-  window->render_rect.x = window->render_rect.y = 0;
+  window->render_rect.x = x;
+  window->render_rect.y = y;
   window->render_rect.w = width;
   window->render_rect.h = height;
   window->have_render_rect = FALSE;
@@ -1079,7 +1081,19 @@ gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height,
   g_mutex_lock (&context->lock);
 
   window->win = XCreateSimpleWindow (context->disp,
-      context->root, 0, 0, width, height, 0, 0, context->black);
+      context->root, x, y, width, height, 0, 0, context->black);
+
+  /* Apply size hints */
+  hints.flags = USSize;
+
+  if (position)
+    hints.flags |= USPosition;
+
+  hints.x = x;
+  hints.y = y;
+  hints.width = width;
+  hints.height = height;
+  XSetWMNormalHints (context->disp, window->win, &hints);
 
   /* We have to do that to prevent X from redrawing the background on
    * ConfigureNotify. This takes away flickering of video when resizing. */
@@ -1378,6 +1392,7 @@ gst_xwindow_update_geometry (GstXWindow * window)
     window->render_rect.x = window->render_rect.y = 0;
     window->render_rect.w = attr.width;
     window->render_rect.h = attr.height;
+    window->have_render_rect = FALSE;
   }
 
   g_mutex_unlock (&context->lock);

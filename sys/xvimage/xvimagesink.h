@@ -136,6 +136,8 @@ struct _GstXvImageSink
   GstVideoRectangle render_rect;
 
   guintptr xwindow_id;
+
+  gboolean decorations;
 };
 
 struct _GstXvImageSinkClass

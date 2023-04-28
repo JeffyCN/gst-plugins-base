@@ -255,7 +255,8 @@ struct _GstXWindow
 G_END_DECLS
 
 GstXWindow *   gst_xvcontext_create_xwindow     (GstXvContext * context,
-                                                 gint width, gint height);
+                                                 gint width, gint height,
+                                                 gboolean decorations);
 GstXWindow *   gst_xvcontext_create_xwindow_from_xid (GstXvContext * context, XID xid);
 
 void           gst_xwindow_destroy              (GstXWindow * window);

@@ -1011,7 +1011,8 @@ gst_xvcontext_set_colorimetry (GstXvContext * context,
 }
 
 GstXWindow *
-gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height)
+gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height,
+    gboolean decorations)
 {
   GstXWindow *window;
   Atom wm_delete;
@@ -1054,7 +1055,7 @@ gst_xvcontext_create_xwindow (GstXvContext * context, gint width, gint height)
     hints = g_malloc0 (sizeof (MotifWmHints));
 
     hints->flags |= MWM_HINTS_DECORATIONS;
-    hints->decorations = 1 << 0;
+    hints->decorations = decorations ? 1 << 0 : 0;
 
     XChangeProperty (context->disp, window->win,
         hints_atom, hints_atom, 32, PropModeReplace,

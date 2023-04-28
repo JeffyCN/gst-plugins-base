@@ -255,7 +255,9 @@ struct _GstXWindow
 G_END_DECLS
 
 GstXWindow *   gst_xvcontext_create_xwindow     (GstXvContext * context,
+                                                 gint x, gint y,
                                                  gint width, gint height,
+                                                 gboolean position,
                                                  gboolean decorations);
 GstXWindow *   gst_xvcontext_create_xwindow_from_xid (GstXvContext * context, XID xid);
 

@@ -230,6 +230,13 @@ gst_gl_window_x11_create_window (GstGLWindowX11 * window_x11)
       window_x11->visual_info->depth, InputOutput,
       window_x11->visual_info->visual, mask, &win_attr);
 
+  /* Set USPosition for toplevel window */
+  if (!window_x11->parent_win) {
+    XSizeHints hints = {0};
+    hints.flags  = USPosition;
+    XSetWMNormalHints (window_x11->device, window_x11->internal_win_id, &hints);
+  }
+
   gst_gl_window_x11_handle_events (GST_GL_WINDOW (window_x11),
       window_x11->priv->handle_events);
 
@@ -410,6 +417,12 @@ _show_window (GstGLWindow * window)
   GstGLWindowX11 *window_x11 = GST_GL_WINDOW_X11 (window);
   guint width = window_x11->priv->preferred_width;
   guint height = window_x11->priv->preferred_height;
+
+  if (window_x11->priv->render_rect.w > 0 &&
+      window_x11->priv->render_rect.h > 0) {
+    width = window_x11->priv->render_rect.w;
+    height = window_x11->priv->render_rect.h;
+  }
 
   if (!window_x11->visible) {
     if (!window_x11->parent_win) {

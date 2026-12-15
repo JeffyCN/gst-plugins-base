@@ -1696,6 +1696,15 @@ gst_xv_image_sink_expose (GstVideoOverlay * overlay)
 
   GST_DEBUG ("doing expose");
   gst_xv_image_sink_xwindow_update_geometry (xvimagesink);
+
+  g_mutex_lock (&xvimagesink->flow_lock);
+  if (GST_VIDEO_SINK_WIDTH (xvimagesink) <= 0 ||
+      GST_VIDEO_SINK_HEIGHT (xvimagesink) <= 0) {
+    g_mutex_unlock (&xvimagesink->flow_lock);
+    return;
+  }
+  g_mutex_unlock (&xvimagesink->flow_lock);
+
   gst_xv_image_sink_xvimage_put (xvimagesink, NULL);
 }
 

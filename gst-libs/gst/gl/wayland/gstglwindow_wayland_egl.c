@@ -761,6 +761,16 @@ _set_render_rectangle (gpointer data)
 
   window_resize (render->window_egl, render->rect.w, render->rect.h);
 
+  /* HACK: Position toplevel xdg_surface via Rockchip Weston's zero-sized
+   * geometry extension (weston 0011-HACK-xdg-shell). Restrict to toplevel
+   * windows with non-zero offset so standard compositors do not receive an
+   * invalid 0x0 geometry during normal (0,0) sizing. */
+  if (!render->window_egl->window.subsurface &&
+      render->window_egl->window.xdg_surface &&
+      (render->rect.x != 0 || render->rect.y != 0))
+    xdg_surface_set_window_geometry (render->window_egl->window.xdg_surface,
+        render->rect.x, render->rect.y, 0, 0);
+
   render->window_egl->window.render_rect = render->rect;
 }
 

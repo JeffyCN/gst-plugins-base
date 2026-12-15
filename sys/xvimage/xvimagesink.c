@@ -430,6 +430,10 @@ gst_xv_image_sink_xvimage_put (GstXvImageSink * xvimagesink,
   GstVideoRectangle mem_crop;
   GstXWindow *xwindow;
 
+  /* Ask for window handle */
+  if (G_UNLIKELY (!xvimagesink->xwindow))
+    gst_video_overlay_prepare_window_handle (GST_VIDEO_OVERLAY (xvimagesink));
+
   /* We take the flow_lock. If expose is in there we don't want to run
      concurrently from the data flow thread */
   g_mutex_lock (&xvimagesink->flow_lock);
@@ -1148,13 +1152,15 @@ gst_xv_image_sink_setcaps (GstBaseSink * bsink, GstCaps * caps)
     goto no_display_size;
 
   g_mutex_lock (&xvimagesink->flow_lock);
-  if (!xvimagesink->xwindow) {
+  if (!xvimagesink->xwindow_id) {
+    GST_WARNING_OBJECT (xvimagesink, "overlay window not ready");
+  } else if (!xvimagesink->xwindow) {
     xvimagesink->xwindow = gst_xv_image_sink_xwindow_new (xvimagesink,
         GST_VIDEO_SINK_WIDTH (xvimagesink),
         GST_VIDEO_SINK_HEIGHT (xvimagesink));
   }
 
-  if (xvimagesink->pending_render_rect) {
+  if (xvimagesink->pending_render_rect && xvimagesink->xwindow) {
     xvimagesink->pending_render_rect = FALSE;
     gst_xwindow_set_render_rectangle (xvimagesink->xwindow,
         xvimagesink->render_rect.x, xvimagesink->render_rect.y,
@@ -1435,6 +1441,12 @@ invalid_buffer:
   }
 no_window:
   {
+    /* HACK: Defer window prepare when getting zero window handle */
+    if (!xvimagesink->xwindow_id) {
+      GST_WARNING_OBJECT (xvimagesink, "buffer dropped (window not ready)");
+      goto done;
+    }
+
     /* No Window available to put our image into */
     GST_WARNING_OBJECT (xvimagesink, "could not output image - no window");
     res = GST_FLOW_ERROR;
@@ -1650,18 +1662,7 @@ gst_xv_image_sink_set_window_handle (GstVideoOverlay * overlay, guintptr id)
     xvimagesink->xwindow = NULL;
   }
 
-  /* If the xid is 0 we go back to an internal window */
-  if (xwindow_id == 0) {
-    /* If no width/height caps nego did not happen window will be created
-       during caps nego then */
-    if (GST_VIDEO_SINK_WIDTH (xvimagesink)
-        && GST_VIDEO_SINK_HEIGHT (xvimagesink)) {
-      xwindow =
-          gst_xv_image_sink_xwindow_new (xvimagesink,
-          GST_VIDEO_SINK_WIDTH (xvimagesink),
-          GST_VIDEO_SINK_HEIGHT (xvimagesink));
-    }
-  } else {
+  if ((xvimagesink->xwindow_id = xwindow_id)) {
     xwindow = gst_xvcontext_create_xwindow_from_xid (context, xwindow_id);
     gst_xwindow_set_event_handling (xwindow, xvimagesink->handle_events);
   }
@@ -2310,6 +2311,9 @@ gst_xv_image_sink_init (GstXvImageSink * xvimagesink)
   xvimagesink->handle_expose = TRUE;
 
   xvimagesink->draw_borders = TRUE;
+
+  /* HACK: Use a non-zero initial ID to detect overlay mode */
+  xvimagesink->xwindow_id = -1;
 }
 
 static void

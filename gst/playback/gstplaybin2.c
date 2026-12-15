@@ -424,6 +424,7 @@ struct _GstPlayBin
   GMutex dyn_lock;
   /* if we are shutting down or not */
   gint shutdown;
+  gint draining;                /* non-zero while setup_next_source() runs */
   gboolean async_pending;       /* async-start has been emitted */
 
   GMutex elements_lock;
@@ -3133,7 +3134,17 @@ combiner_active_pad_changed (GObject * combiner, GParamSpec * pspec,
   GstSourceCombine *combine = NULL;
   int i;
 
-  GST_PLAY_BIN_LOCK (playbin);
+  /* Avoid AB-BA deadlock with drained_cb -> setup_next_source() tearing down
+   * the old group while holding playbin->lock, without dropping notifications
+   * during normal playback. */
+  if (!g_rec_mutex_trylock (&playbin->lock)) {
+    if (g_atomic_int_get (&playbin->draining)) {
+      GST_DEBUG_OBJECT (playbin,
+          "Skipping pad-change notification while draining");
+      return;
+    }
+    GST_PLAY_BIN_LOCK (playbin);
+  }
   group = get_group (playbin);
 
   for (i = 0; i < PLAYBIN_STREAM_LAST; i++) {
@@ -3965,7 +3976,9 @@ drained_cb (GstElement * decodebin, GstSourceGroup * group)
 
   /* now activate the next group. If the app did not set a uri, this will
    * fail and we can do EOS */
+  g_atomic_int_inc (&playbin->draining);
   setup_next_source (playbin, GST_STATE_PAUSED);
+  g_atomic_int_dec_and_test (&playbin->draining);
 }
 
 static gboolean

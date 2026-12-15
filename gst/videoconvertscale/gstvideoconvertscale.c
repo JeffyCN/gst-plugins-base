@@ -1251,6 +1251,34 @@ score_value (GstBaseTransform * base, const GstVideoFormatInfo * in_info,
       loss += SCORE_DEPTH_LOSS;
   }
 
+  {
+    const char *buf = g_getenv ("GST_VIDEO_CONVERT_PREFERRED_FORMAT");
+    if (buf && buf[0]) {
+      const char *name = GST_VIDEO_FORMAT_INFO_NAME (t_info);
+      int preferred_loss = 1;
+      size_t len = strlen (name);
+
+      /* lower other formats */
+      loss += 1024;
+
+      while (buf) {
+        while (buf[0] == ':')
+          buf++;
+        if (!buf[0])
+          break;
+
+        if (!strncmp (buf, name, len)
+            && (buf[len] == '\0' || buf[len] == ':')) {
+          loss = preferred_loss;
+          break;
+        }
+
+        buf = strchr (buf, ':');
+        preferred_loss++;
+      }
+    }
+  }
+
   GST_DEBUG_OBJECT (base, "score %s -> %s = %d",
       GST_VIDEO_FORMAT_INFO_NAME (in_info),
       GST_VIDEO_FORMAT_INFO_NAME (t_info), loss);

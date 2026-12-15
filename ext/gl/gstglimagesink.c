@@ -1570,6 +1570,16 @@ update_output_format (GstGLImageSink * glimage_sink)
    * between the texture allocated size and the display size. */
   glimage_sink->padded_width = GST_VIDEO_INFO_WIDTH (out_info);
   glimage_sink->padded_height = GST_VIDEO_INFO_HEIGHT (out_info);
+  glimage_sink->crop_x = 0;
+  glimage_sink->crop_y = 0;
+  glimage_sink->crop_width = 0;
+  glimage_sink->crop_height = 0;
+  glimage_sink->crop_tex_x = 0;
+  glimage_sink->crop_tex_y = 0;
+  glimage_sink->crop_tex_width = 0;
+  glimage_sink->crop_tex_height = 0;
+  glimage_sink->crop_tex_padded_width = 0;
+  glimage_sink->crop_tex_padded_height = 0;
 
   mv_mode = GST_VIDEO_INFO_MULTIVIEW_MODE (&glimage_sink->in_info);
 
@@ -2284,6 +2294,17 @@ gst_glimage_sink_cleanup_glthread (GstGLImageSink * gl_sink)
     gl_sink->vertex_buffer = 0;
   }
 
+  gl_sink->crop_x = 0;
+  gl_sink->crop_y = 0;
+  gl_sink->crop_width = 0;
+  gl_sink->crop_height = 0;
+  gl_sink->crop_tex_x = 0;
+  gl_sink->crop_tex_y = 0;
+  gl_sink->crop_tex_width = 0;
+  gl_sink->crop_tex_height = 0;
+  gl_sink->crop_tex_padded_width = 0;
+  gl_sink->crop_tex_padded_height = 0;
+
   if (gl_sink->vbo_indices) {
     gl->DeleteBuffers (1, &gl_sink->vbo_indices);
     gl_sink->vbo_indices = 0;
@@ -2291,6 +2312,95 @@ gst_glimage_sink_cleanup_glthread (GstGLImageSink * gl_sink)
 
   if (gl_sink->overlay_compositor)
     gst_gl_overlay_compositor_free_overlays (gl_sink->overlay_compositor);
+}
+
+/* Recalculate the display size and the centered display rectangle for a
+ * video of @width x @height, mirroring configure_display_from_info() and
+ * the default (non-reshaped) branch of gst_glimage_sink_on_resize().
+ * Called with object lock held. */
+static void
+update_display_rect_from_crop (GstGLImageSink * gl_sink, gint width,
+    gint height)
+{
+  gint par_n = GST_VIDEO_INFO_PAR_N (&gl_sink->out_info);
+  gint par_d = GST_VIDEO_INFO_PAR_D (&gl_sink->out_info);
+  gint display_par_n, display_par_d;
+  guint num, den;
+
+  width = MAX (1, width);
+  height = MAX (1, height);
+
+  if (!par_n)
+    par_n = 1;
+
+  if (gl_sink->par_n != 0 && gl_sink->par_d != 0) {
+    display_par_n = gl_sink->par_n;
+    display_par_d = gl_sink->par_d;
+  } else {
+    display_par_n = 1;
+    display_par_d = 1;
+  }
+
+  if (!gst_video_calculate_display_ratio (&num, &den, width, height, par_n,
+          par_d, display_par_n, display_par_d)) {
+    num = width;
+    den = height;
+  }
+
+  if (height % den == 0) {
+    GST_VIDEO_SINK_WIDTH (gl_sink) =
+        (gint) gst_util_uint64_scale_int (height, num, den);
+    GST_VIDEO_SINK_HEIGHT (gl_sink) = height;
+  } else if (width % num == 0) {
+    GST_VIDEO_SINK_WIDTH (gl_sink) = width;
+    GST_VIDEO_SINK_HEIGHT (gl_sink) =
+        (gint) gst_util_uint64_scale_int (width, den, num);
+  } else {
+    GST_VIDEO_SINK_WIDTH (gl_sink) =
+        (gint) gst_util_uint64_scale_int (height, num, den);
+    GST_VIDEO_SINK_HEIGHT (gl_sink) = height;
+  }
+
+  if (gl_sink->keep_aspect_ratio) {
+    GstVideoRectangle src, dst, result;
+    gint src_w = GST_VIDEO_SINK_WIDTH (gl_sink);
+    gint src_h = GST_VIDEO_SINK_HEIGHT (gl_sink);
+
+    if (gl_sink->current_rotate_method == GST_VIDEO_ORIENTATION_90R
+        || gl_sink->current_rotate_method == GST_VIDEO_ORIENTATION_90L
+        || gl_sink->current_rotate_method == GST_VIDEO_ORIENTATION_UL_LR
+        || gl_sink->current_rotate_method == GST_VIDEO_ORIENTATION_UR_LL) {
+      gint tmp = src_w;
+      src_w = src_h;
+      src_h = tmp;
+    }
+
+    src.x = 0;
+    src.y = 0;
+    src.w = src_w;
+    src.h = src_h;
+
+    dst.x = 0;
+    dst.y = 0;
+    dst.w = MAX (1, gl_sink->window_width);
+    dst.h = MAX (1, gl_sink->window_height);
+
+    gst_video_sink_center_rect (src, dst, &result, TRUE);
+    gl_sink->display_rect = result;
+  } else {
+    gl_sink->display_rect.x = 0;
+    gl_sink->display_rect.y = 0;
+    gl_sink->display_rect.w = MAX (1, gl_sink->window_width);
+    gl_sink->display_rect.h = MAX (1, gl_sink->window_height);
+  }
+
+  GST_DEBUG_OBJECT (gl_sink, "cropped display area now %u,%u %ux%u",
+      gl_sink->display_rect.x, gl_sink->display_rect.y,
+      gl_sink->display_rect.w, gl_sink->display_rect.h);
+
+  /* adopt the true size for a self-created window, the same way a
+   * mid-stream resolution change does */
+  gl_sink->need_resize_window = TRUE;
 }
 
 /* Called with object lock held */
@@ -2416,6 +2526,57 @@ gst_glimage_sink_on_draw (GstGLImageSink * gl_sink)
   window = gst_gl_context_get_window (gl_sink->context);
   window->is_drawing = TRUE;
 
+  /* check for the crop meta before drawing: the caps of padded formats
+   * (e.g. AFBC dma-bufs) describe the padded texture, the crop meta
+   * describes the region to actually display */
+  if (gl_sink->stored_buffer[0]) {
+    GstVideoMeta *v_meta =
+        gst_buffer_get_video_meta (gl_sink->stored_buffer[0]);
+    GstVideoCropMeta *c_meta = v_meta ?
+        gst_buffer_get_video_crop_meta (gl_sink->stored_buffer[0]) : NULL;
+
+    if (v_meta && c_meta && c_meta->width > 0 && c_meta->height > 0 &&
+        c_meta->x <= (guint) v_meta->width &&
+        c_meta->width <= (guint) v_meta->width - c_meta->x &&
+        c_meta->y <= (guint) v_meta->height &&
+        c_meta->height <= (guint) v_meta->height - c_meta->y) {
+      if (c_meta->x != (guint) gl_sink->crop_x ||
+          c_meta->y != (guint) gl_sink->crop_y ||
+          c_meta->width != (guint) gl_sink->crop_width ||
+          c_meta->height != (guint) gl_sink->crop_height) {
+        gl_sink->crop_x = c_meta->x;
+        gl_sink->crop_y = c_meta->y;
+        gl_sink->crop_width = c_meta->width;
+        gl_sink->crop_height = c_meta->height;
+
+        if (!gst_gl_window_controls_viewport (window)) {
+          /* the caps width/height is the padded size; the display size
+           * and the centered rectangle must follow the cropped size */
+          GST_DEBUG_OBJECT (gl_sink, "applying crop meta %u,%u %ux%u",
+              c_meta->x, c_meta->y, c_meta->width, c_meta->height);
+          update_display_rect_from_crop (gl_sink, c_meta->width,
+              c_meta->height);
+        }
+      }
+    } else if (gl_sink->crop_width > 0) {
+      /* the crop meta disappeared; restore the display geometry for
+       * the full frame, mirroring the quad restore below */
+      gl_sink->crop_x = 0;
+      gl_sink->crop_y = 0;
+      gl_sink->crop_width = 0;
+      gl_sink->crop_height = 0;
+
+      if (!gst_gl_window_controls_viewport (window)) {
+        GST_DEBUG_OBJECT (gl_sink, "crop meta gone; full-frame display");
+        update_display_rect_from_crop (gl_sink,
+            v_meta ? (gint) v_meta->width :
+                GST_VIDEO_INFO_WIDTH (&gl_sink->out_info),
+            v_meta ? (gint) v_meta->height :
+                GST_VIDEO_INFO_HEIGHT (&gl_sink->out_info));
+      }
+    }
+  }
+
   /* opengl scene */
   gst_gl_insert_debug_marker (gl_sink->context, "%s element drawing texture %u",
       GST_OBJECT_NAME (gl_sink), gl_sink->redisplay_texture);
@@ -2483,7 +2644,54 @@ gst_glimage_sink_on_draw (GstGLImageSink * gl_sink)
 
     GstVideoMeta *v_meta =
         gst_buffer_get_video_meta (gl_sink->stored_buffer[0]);
-    if (v_meta && (v_meta->width != gl_sink->padded_width
+    GstVideoCropMeta *c_meta = v_meta ?
+        gst_buffer_get_video_crop_meta (gl_sink->stored_buffer[0]) : NULL;
+
+    if (v_meta && c_meta && c_meta->width > 0 && c_meta->height > 0 &&
+        c_meta->x <= (guint) v_meta->width &&
+        c_meta->width <= (guint) v_meta->width - c_meta->x &&
+        c_meta->y <= (guint) v_meta->height &&
+        c_meta->height <= (guint) v_meta->height - c_meta->y) {
+      /* the texture spans the padded vmeta size; map the texture
+       * coordinates onto the cropped region only.  Tracked separately
+       * from crop_x/y/width/height: those may already have been
+       * consumed by the display-geometry update above in this call. */
+      if (c_meta->x != (guint) gl_sink->crop_tex_x ||
+          c_meta->y != (guint) gl_sink->crop_tex_y ||
+          c_meta->width != (guint) gl_sink->crop_tex_width ||
+          c_meta->height != (guint) gl_sink->crop_tex_height ||
+          v_meta->width != (guint) gl_sink->crop_tex_padded_width ||
+          v_meta->height != (guint) gl_sink->crop_tex_padded_height) {
+        gdouble u_off = (gdouble) c_meta->x / v_meta->width;
+        gdouble v_off = (gdouble) c_meta->y / v_meta->height;
+        gdouble u_scale = (gdouble) c_meta->width / v_meta->width;
+        gdouble v_scale = (gdouble) c_meta->height / v_meta->height;
+
+        GLfloat crop_vertices[20];
+        memcpy (crop_vertices, vertices, sizeof (crop_vertices));
+
+        for (int i = 0; i < 4; i++) {
+          crop_vertices[i * 5 + 3] =
+              u_off + crop_vertices[i * 5 + 3] * u_scale;       /* U */
+          crop_vertices[i * 5 + 4] =
+              v_off + crop_vertices[i * 5 + 4] * v_scale;       /* V */
+        }
+
+        gl->BufferData (GL_ARRAY_BUFFER, 4 * 5 * sizeof (GLfloat),
+            crop_vertices, GL_STATIC_DRAW);
+
+        GST_DEBUG_OBJECT (gl_sink, "texture coordinates cropped to "
+            "%u,%u %ux%u of %ux%u", c_meta->x, c_meta->y, c_meta->width,
+            c_meta->height, v_meta->width, v_meta->height);
+
+        gl_sink->crop_tex_x = c_meta->x;
+        gl_sink->crop_tex_y = c_meta->y;
+        gl_sink->crop_tex_width = c_meta->width;
+        gl_sink->crop_tex_height = c_meta->height;
+        gl_sink->crop_tex_padded_width = v_meta->width;
+        gl_sink->crop_tex_padded_height = v_meta->height;
+      }
+    } else if (v_meta && (v_meta->width != gl_sink->padded_width
             || v_meta->height != gl_sink->padded_height)) {
       gdouble padded_width = v_meta->width;
       gdouble padded_height = v_meta->height;
@@ -2506,6 +2714,24 @@ gst_glimage_sink_on_draw (GstGLImageSink * gl_sink)
 
       gl_sink->padded_width = v_meta->width;
       gl_sink->padded_height = v_meta->height;
+
+      gl_sink->crop_tex_x = 0;
+      gl_sink->crop_tex_y = 0;
+      gl_sink->crop_tex_width = 0;
+      gl_sink->crop_tex_height = 0;
+      gl_sink->crop_tex_padded_width = 0;
+      gl_sink->crop_tex_padded_height = 0;
+    } else if (gl_sink->crop_tex_width > 0) {
+      /* the crop meta disappeared; restore the full quad */
+      gl->BufferData (GL_ARRAY_BUFFER, sizeof (vertices), vertices,
+          GL_STATIC_DRAW);
+
+      gl_sink->crop_tex_x = 0;
+      gl_sink->crop_tex_y = 0;
+      gl_sink->crop_tex_width = 0;
+      gl_sink->crop_tex_height = 0;
+      gl_sink->crop_tex_padded_width = 0;
+      gl_sink->crop_tex_padded_height = 0;
     }
 
     {
@@ -2582,7 +2808,11 @@ gst_glimage_sink_redisplay (GstGLImageSink * gl_sink)
   GstGLWindow *window;
   GstBuffer *old_stored_buffer[2], *old_sync;
   gulong handler_id;
-  gboolean resize_window = gl_sink->need_resize_window;
+  gboolean resize_window;
+
+  GST_GLIMAGE_SINK_LOCK (gl_sink);
+  resize_window = gl_sink->need_resize_window;
+  GST_GLIMAGE_SINK_UNLOCK (gl_sink);
 
   window = gst_gl_context_get_window (gl_sink->context);
   if (!window)
@@ -2608,10 +2838,15 @@ gst_glimage_sink_redisplay (GstGLImageSink * gl_sink)
   }
 
   if (resize_window) {
-    gl_sink->need_resize_window = FALSE;
+    gint sink_w, sink_h;
 
-    gst_gl_window_set_preferred_size (window, GST_VIDEO_SINK_WIDTH (gl_sink),
-        GST_VIDEO_SINK_HEIGHT (gl_sink));
+    GST_GLIMAGE_SINK_LOCK (gl_sink);
+    gl_sink->need_resize_window = FALSE;
+    sink_w = GST_VIDEO_SINK_WIDTH (gl_sink);
+    sink_h = GST_VIDEO_SINK_HEIGHT (gl_sink);
+    GST_GLIMAGE_SINK_UNLOCK (gl_sink);
+
+    gst_gl_window_set_preferred_size (window, sink_w, sink_h);
     gst_gl_window_show (window);
   }
 

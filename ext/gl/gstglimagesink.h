@@ -77,6 +77,20 @@ struct _GstGLImageSink
     gint padded_width;
     gint padded_height;
 
+    /* saved crop rectangle (in texture pixels) applied to the display
+     * geometry, used to detect changes; crop_width <= 0 when no crop
+     * is applied */
+    gint crop_x, crop_y;
+    gint crop_width, crop_height;
+
+    /* saved crop rectangle currently applied to the texture
+     * coordinates; tracked separately so a geometry-only update does
+     * not swallow the change; crop_tex_width <= 0 when no crop is
+     * applied */
+    gint crop_tex_x, crop_tex_y;
+    gint crop_tex_width, crop_tex_height;
+    gint crop_tex_padded_width, crop_tex_padded_height;
+
     GstGLDisplay *display;
     GstGLContext *context;
     GstGLContext *other_context;

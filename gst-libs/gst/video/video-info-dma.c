@@ -35,6 +35,10 @@
 #include "video-info-dma.h"
 #include "ext/drm_fourcc.h"
 
+#ifndef DRM_FORMAT_P210
+#define DRM_FORMAT_P210 fourcc_code('P', '2', '1', '0')
+#endif
+
 #include <gst/allocators/gstdmabuf.h>
 
 #ifndef GST_DISABLE_GST_DEBUG
@@ -625,6 +629,7 @@ static const struct FormatMap
   {GST_VIDEO_FORMAT_GRAY16_LE, DRM_FORMAT_R16, DRM_FORMAT_MOD_LINEAR},
   {GST_VIDEO_FORMAT_GRAY16_BE, DRM_FORMAT_R16 | DRM_FORMAT_BIG_ENDIAN, DRM_FORMAT_MOD_LINEAR},
   {GST_VIDEO_FORMAT_NV16_10LE40, DRM_FORMAT_NV20, DRM_FORMAT_MOD_LINEAR},
+  {GST_VIDEO_FORMAT_P210_10LE, DRM_FORMAT_P210, DRM_FORMAT_MOD_LINEAR},
   {GST_VIDEO_FORMAT_P016_LE, DRM_FORMAT_P016, DRM_FORMAT_MOD_LINEAR},
   /* Keep the AFBC entries last: the gst-format lookups are first-match
    * and must keep resolving to the linear fourccs. */

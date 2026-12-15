@@ -50,6 +50,10 @@
 #include <drm.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
+
+#ifndef DRM_FORMAT_P210
+#define DRM_FORMAT_P210 fourcc_code('P', '2', '1', '0')
+#endif
 #endif
 
 #define GST_CAT_DEFAULT drmdumballocator_debug
@@ -196,6 +200,7 @@ gst_drm_height_from_drm (guint32 drmfmt, guint32 height)
       break;
     case DRM_FORMAT_NV16:
     case DRM_FORMAT_NV61:
+    case DRM_FORMAT_P210:
       ret = height * 2;
       break;
     case DRM_FORMAT_NV24:
@@ -229,6 +234,7 @@ gst_drm_bpp_from_drm (guint32 drm_fourcc)
       bpp = 10;
       break;
     case DRM_FORMAT_P010:
+    case DRM_FORMAT_P210:
       bpp = 16;
       break;
     case DRM_FORMAT_UYVY:

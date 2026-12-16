@@ -1429,10 +1429,50 @@ _dma_buf_upload_transform_caps_common (GstCaps * caps,
 
     if (!g_strcmp0 (from_feature, GST_CAPS_FEATURE_MEMORY_DMABUF) ||
         !g_strcmp0 (to_feature, GST_CAPS_FEATURE_MEMORY_DMABUF)) {
-      /* Convert drm-format/format fields for DMABuf */
-      if (!_dma_buf_convert_format_field_in_structure (context, s,
-              direction, flags)) {
-        gst_structure_free (s);
+      if (direction == GST_PAD_SINK &&
+          g_strcmp0 (gst_structure_get_string (s, "format"), "DMA_DRM") != 0 &&
+          !gst_structure_get_value (s, "drm-format")) {
+        /* Legacy per-feature DMABuf caps (format=NV12 and friends) carry no
+         * drm-format field and are implicitly DRM_FORMAT_MOD_LINEAR. Keep
+         * the gst format, gated on EGL linear import support of the
+         * matching fourcc, like the system memory path below. */
+        if (!_dma_buf_filter_egl_supported_formats (context, s,
+                flags & GST_GL_DRM_FORMAT_INCLUDE_EXTERNAL)) {
+          gst_structure_free (s);
+          continue;
+        }
+
+        if (flags & GST_GL_DRM_FORMAT_DIRECT_IMPORT)
+          gst_structure_set (s, "format", G_TYPE_STRING, "RGBA", NULL);
+      } else {
+        GstStructure *legacy_s = NULL;
+
+        if (direction == GST_PAD_SRC &&
+            !g_strcmp0 (to_feature, GST_CAPS_FEATURE_MEMORY_DMABUF)) {
+          legacy_s = gst_structure_copy (s);
+          gst_structure_remove_field (legacy_s, "drm-format");
+          if (flags & GST_GL_DRM_FORMAT_DIRECT_IMPORT)
+            _set_default_formats_list (legacy_s);
+          if (!_dma_buf_filter_egl_supported_formats (context, legacy_s,
+                  flags & GST_GL_DRM_FORMAT_INCLUDE_EXTERNAL)) {
+            gst_structure_free (legacy_s);
+            legacy_s = NULL;
+          }
+        }
+
+        /* Convert drm-format/format fields for DMABuf */
+        if (!_dma_buf_convert_format_field_in_structure (context, s,
+                direction, flags)) {
+          gst_structure_free (s);
+          s = NULL;
+        }
+
+        if (s)
+          gst_caps_append_structure_full (tmp_caps, s,
+              gst_caps_features_copy (features));
+        if (legacy_s)
+          gst_caps_append_structure_full (tmp_caps, legacy_s,
+              gst_caps_features_copy (features));
         continue;
       }
     } else {
@@ -3903,42 +3943,102 @@ gst_gl_upload_fixate_caps (GstGLUpload * upload, GstPadDirection direction,
     gst_caps_unref (current_method_caps);
   }
 done:
-  GST_OBJECT_UNLOCK (upload);
+  {
+    GstGLTextureTarget first_target = GST_GL_TEXTURE_TARGET_2D;
+    gint target_step = 1;
+#if GST_GL_HAVE_DMABUF
+    GstGLContext *ctx = upload->context ? gst_object_ref (upload->context) : NULL;
+#endif
 
-  /* Prefer target 2D->rectangle->oes */
-  for (target = GST_GL_TEXTURE_TARGET_2D;
-      target <= GST_GL_TEXTURE_TARGET_EXTERNAL_OES; target++) {
-    n = gst_caps_get_size (othercaps);
-    for (i = 0; i < n; i++) {
-      GstStructure *s;
+    GST_OBJECT_UNLOCK (upload);
 
-      s = gst_caps_get_structure (othercaps, i);
-      if (_structure_check_target (s, 1 << target))
-        break;
-    }
+#if GST_GL_HAVE_DMABUF
+    /* Prefer target 2D->rectangle->oes, except when the input is dmabuf:
+     * some drivers (e.g. Mali) only support importing dmabufs as
+     * EXTERNAL_OES textures and preferring 2D would silently disable the
+     * zero-copy direct import, so try external-oes first for any dmabuf
+     * input (multi-planar YUV included).  Downstream caps intersection
+     * still filters 2D-only consumers, and a failing direct import falls
+     * through to the next uploader at runtime.  Set
+     * GST_GL_UPLOAD_PREFER_2D=1 to restore the old order. */
+    {
+      GstVideoInfoDmaDrm dma_info;
+      GstVideoInfo sys_info;
+      const gchar *env;
+      gboolean is_dmabuf;
+      GstCapsFeatures *cf;
 
-    /* If the target is found, fixate the other fields */
-    if (i < n) {
-      GstCapsFeatures *features;
-
-      features = gst_caps_get_features (othercaps, i);
-
-      ret_caps = gst_caps_new_empty ();
-      gst_caps_append_structure_full (ret_caps,
-          gst_structure_copy (gst_caps_get_structure (othercaps, i)),
-          gst_caps_features_copy (features));
-
-      ret_caps = gst_caps_fixate (ret_caps);
-
-      if (gst_caps_features_contains (features,
-              GST_CAPS_FEATURE_MEMORY_GL_MEMORY)) {
-        gst_caps_set_simple (ret_caps, "texture-target", G_TYPE_STRING,
-            gst_gl_texture_target_to_string (target), NULL);
+      gst_video_info_dma_drm_init (&dma_info);
+      is_dmabuf = gst_video_is_dma_drm_caps (caps);
+      if (is_dmabuf) {
+        gst_video_info_dma_drm_from_caps (&dma_info, caps);
+      } else if (gst_video_info_from_caps (&sys_info, caps)) {
+        gst_video_info_dma_drm_from_video_info (&dma_info, &sys_info,
+            DRM_FORMAT_MOD_LINEAR);
+        cf = gst_caps_get_features (caps, 0);
+        if (cf && gst_caps_features_contains (cf, GST_CAPS_FEATURE_MEMORY_DMABUF))
+          is_dmabuf = TRUE;
       }
 
-      gst_caps_unref (othercaps);
+      env = g_getenv ("GST_GL_UPLOAD_PREFER_2D");
+      if (!(env && strcmp (env, "1") == 0) && is_dmabuf) {
+        gboolean oes_ok = TRUE, d2_ok = FALSE;
 
-      goto out;
+        /* without an EGL context (early fixation) optimistically prefer
+         * external-oes for dmabuf/YUV */
+        if (ctx && gst_gl_context_get_gl_platform (ctx) == GST_GL_PLATFORM_EGL) {
+          oes_ok = gst_egl_image_check_dmabuf_direct_with_dma_drm (ctx,
+              &dma_info, GST_GL_TEXTURE_TARGET_EXTERNAL_OES);
+          d2_ok = gst_egl_image_check_dmabuf_direct_with_dma_drm (ctx,
+              &dma_info, GST_GL_TEXTURE_TARGET_2D);
+        }
+
+        if (oes_ok && !d2_ok) {
+          first_target = GST_GL_TEXTURE_TARGET_EXTERNAL_OES;
+          target_step = -1;
+        }
+      }
+    }
+    if (ctx)
+      gst_object_unref (ctx);
+#endif
+
+    for (target = first_target;
+        target >= GST_GL_TEXTURE_TARGET_2D
+        && target <= GST_GL_TEXTURE_TARGET_EXTERNAL_OES;
+        target += target_step) {
+      n = gst_caps_get_size (othercaps);
+      for (i = 0; i < n; i++) {
+        GstStructure *s;
+
+        s = gst_caps_get_structure (othercaps, i);
+        if (_structure_check_target (s, 1 << target))
+          break;
+      }
+
+      /* If the target is found, fixate the other fields */
+      if (i < n) {
+        GstCapsFeatures *features;
+
+        features = gst_caps_get_features (othercaps, i);
+
+        ret_caps = gst_caps_new_empty ();
+        gst_caps_append_structure_full (ret_caps,
+            gst_structure_copy (gst_caps_get_structure (othercaps, i)),
+            gst_caps_features_copy (features));
+
+        ret_caps = gst_caps_fixate (ret_caps);
+
+        if (gst_caps_features_contains (features,
+                GST_CAPS_FEATURE_MEMORY_GL_MEMORY)) {
+          gst_caps_set_simple (ret_caps, "texture-target", G_TYPE_STRING,
+              gst_gl_texture_target_to_string (target), NULL);
+        }
+
+        gst_caps_unref (othercaps);
+
+        goto out;
+      }
     }
   }
 

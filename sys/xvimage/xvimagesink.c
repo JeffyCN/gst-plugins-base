@@ -200,6 +200,7 @@ enum
   PROP_DRAW_BORDERS,
   PROP_WINDOW_WIDTH,
   PROP_WINDOW_HEIGHT,
+  PROP_DECORATIONS,
   PROP_LAST
 };
 
@@ -555,7 +556,7 @@ gst_xv_image_sink_xwindow_set_title (GstXvImageSink * xvimagesink,
 /* This function handles a GstXWindow creation
  * The width and height are the actual pixel size on the display */
 static GstXWindow *
-gst_xv_image_sink_xwindow_new (GstXvImageSink * xvimagesink,
+gst_xv_image_sink_xwindow_new (GstXvImageSink * xvimagesink, gint x, gint y,
     gint width, gint height)
 {
   GstXWindow *xwindow = NULL;
@@ -565,7 +566,8 @@ gst_xv_image_sink_xwindow_new (GstXvImageSink * xvimagesink,
 
   context = xvimagesink->context;
 
-  xwindow = gst_xvcontext_create_xwindow (context, width, height);
+  xwindow = gst_xvcontext_create_xwindow (context, x, y, width, height,
+      xvimagesink->pending_render_rect, xvimagesink->decorations);
 
   /* set application name as a title */
   gst_xv_image_sink_xwindow_set_title (xvimagesink, xwindow, NULL);
@@ -1155,9 +1157,23 @@ gst_xv_image_sink_setcaps (GstBaseSink * bsink, GstCaps * caps)
   if (!xvimagesink->xwindow_id) {
     GST_WARNING_OBJECT (xvimagesink, "overlay window not ready");
   } else if (!xvimagesink->xwindow) {
+    gint x, y, w, h;
+
+    if (xvimagesink->pending_render_rect) {
+      x = xvimagesink->render_rect.x;
+      y = xvimagesink->render_rect.y;
+      w = xvimagesink->render_rect.w > 0 ? xvimagesink->render_rect.w :
+          GST_VIDEO_SINK_WIDTH (xvimagesink);
+      h = xvimagesink->render_rect.h > 0 ? xvimagesink->render_rect.h :
+          GST_VIDEO_SINK_HEIGHT (xvimagesink);
+    } else {
+      x = y = 0;
+      w = GST_VIDEO_SINK_WIDTH (xvimagesink);
+      h = GST_VIDEO_SINK_HEIGHT (xvimagesink);
+    }
+
     xvimagesink->xwindow = gst_xv_image_sink_xwindow_new (xvimagesink,
-        GST_VIDEO_SINK_WIDTH (xvimagesink),
-        GST_VIDEO_SINK_HEIGHT (xvimagesink));
+        x, y, w, h);
   }
 
   if (xvimagesink->pending_render_rect && xvimagesink->xwindow) {
@@ -2061,6 +2077,11 @@ gst_xv_image_sink_set_property (GObject * object, guint prop_id,
     case PROP_DRAW_BORDERS:
       xvimagesink->draw_borders = g_value_get_boolean (value);
       break;
+    case PROP_DECORATIONS:
+      g_mutex_lock (&xvimagesink->flow_lock);
+      xvimagesink->decorations = g_value_get_boolean (value);
+      g_mutex_unlock (&xvimagesink->flow_lock);
+      break;
     default:
       if (!gst_video_overlay_set_property (object, PROP_LAST, prop_id, value))
         G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -2150,6 +2171,11 @@ gst_xv_image_sink_get_property (GObject * object, guint prop_id,
         g_value_set_uint64 (value, xvimagesink->xwindow->height);
       else
         g_value_set_uint64 (value, 0);
+      break;
+    case PROP_DECORATIONS:
+      g_mutex_lock (&xvimagesink->flow_lock);
+      g_value_set_boolean (value, xvimagesink->decorations);
+      g_mutex_unlock (&xvimagesink->flow_lock);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -2314,6 +2340,8 @@ gst_xv_image_sink_init (GstXvImageSink * xvimagesink)
 
   /* HACK: Use a non-zero initial ID to detect overlay mode */
   xvimagesink->xwindow_id = -1;
+
+  xvimagesink->decorations = TRUE;
 }
 
 static void
@@ -2449,6 +2477,11 @@ gst_xv_image_sink_class_init (GstXvImageSinkClass * klass)
       g_param_spec_uint64 ("window-height", "window-height",
           "Height of the window", 0, G_MAXUINT64, 0,
           G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+
+  g_object_class_install_property (gobject_class, PROP_DECORATIONS,
+      g_param_spec_boolean ("decorations", "decorations",
+          "Allow window decorations", TRUE,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   gobject_class->finalize = gst_xv_image_sink_finalize;
 

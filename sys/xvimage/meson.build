@@ -31,11 +31,12 @@ endif
 xvideo_dep = dependency('xv', required : get_option('xvideo'))
 
 if xvideo_dep.found() and x11_dep.found()
+  libdrm_dep = dependency('libdrm')
   gstxvimage = library('gstxvimagesink',
     xvimage_sources,
     c_args : gst_plugins_base_args + no_warn_args,
     include_directories: [configinc, libsinc],
-    dependencies : [video_dep, gst_base_dep, gst_dep, x11_dep, xshm_dep, xvideo_dep, xi_dep, libm],
+    dependencies : [video_dep, gst_base_dep, gst_dep, x11_dep, xshm_dep, xvideo_dep, xi_dep, libdrm_dep, libm, allocators_dep],
     install : true,
     install_dir : plugins_install_dir,
   )

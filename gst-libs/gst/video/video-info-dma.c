@@ -348,6 +348,22 @@ gst_video_info_dma_drm_from_video_info (GstVideoInfoDmaDrm * drm_info,
   if (fourcc == DRM_FORMAT_INVALID)
     return FALSE;
 
+  if (GST_VIDEO_INFO_IS_AFBC (info)) {
+    /* Mali uses these formats instead */
+    if (format == GST_VIDEO_FORMAT_NV12) {
+      fourcc = DRM_FORMAT_YUV420_8BIT;
+    } else if (format == GST_VIDEO_FORMAT_NV12_10LE40) {
+      fourcc = DRM_FORMAT_YUV420_10BIT;
+    } else if (format == GST_VIDEO_FORMAT_NV16) {
+      fourcc = DRM_FORMAT_YUYV;
+    } else if (format == GST_VIDEO_FORMAT_NV16_10LE40) {
+      fourcc = DRM_FORMAT_NV20;
+    } else {
+      GST_INFO ("unsupported format for AFBC");
+      return FALSE;
+    }
+  }
+
   drm_info->vinfo = *info;
   drm_info->drm_fourcc = fourcc;
   drm_info->drm_modifier = modifier;
@@ -530,6 +546,20 @@ gst_video_dma_drm_fourcc_to_string (guint32 fourcc, guint64 modifier)
 }
 
 /* *INDENT-OFF* */
+
+/* The ARM AFBC modifier Rockchip decoders and planes use for YUV */
+#ifndef AFBC_FORMAT_MOD_BLOCK_SIZE_16x16
+#define AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 (1ULL)
+#endif
+
+#ifndef AFBC_FORMAT_MOD_SPARSE
+#define AFBC_FORMAT_MOD_SPARSE (1ULL << 6)
+#endif
+
+#define DRM_FORMAT_MOD_ARM_AFBC_RK \
+  (DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_SPARSE) | \
+   DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16))
+
 static const struct FormatMap
 {
   GstVideoFormat format;
@@ -596,6 +626,16 @@ static const struct FormatMap
   {GST_VIDEO_FORMAT_GRAY16_BE, DRM_FORMAT_R16 | DRM_FORMAT_BIG_ENDIAN, DRM_FORMAT_MOD_LINEAR},
   {GST_VIDEO_FORMAT_NV16_10LE40, DRM_FORMAT_NV20, DRM_FORMAT_MOD_LINEAR},
   {GST_VIDEO_FORMAT_P016_LE, DRM_FORMAT_P016, DRM_FORMAT_MOD_LINEAR},
+  /* Keep the AFBC entries last: the gst-format lookups are first-match
+   * and must keep resolving to the linear fourccs. */
+  {GST_VIDEO_FORMAT_NV12, DRM_FORMAT_YUV420_8BIT,
+      DRM_FORMAT_MOD_ARM_AFBC_RK},
+  {GST_VIDEO_FORMAT_NV12_10LE40, DRM_FORMAT_YUV420_10BIT,
+      DRM_FORMAT_MOD_ARM_AFBC_RK},
+  {GST_VIDEO_FORMAT_NV16_10LE40, DRM_FORMAT_NV20,
+      DRM_FORMAT_MOD_ARM_AFBC_RK},
+  {GST_VIDEO_FORMAT_NV16, DRM_FORMAT_YUYV,
+      DRM_FORMAT_MOD_ARM_AFBC_RK},
 };
 /* *INDENT-ON* */
 

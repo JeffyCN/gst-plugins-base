@@ -105,6 +105,18 @@
 #define DRM_FORMAT_ABGR16161616   fourcc_code('A', 'B', '4', '8')
 #endif
 
+#ifndef DRM_FORMAT_YUV420_8BIT
+#define DRM_FORMAT_YUV420_8BIT    fourcc_code('Y', 'U', '0', '8')
+#endif
+
+#ifndef DRM_FORMAT_YUV420_10BIT
+#define DRM_FORMAT_YUV420_10BIT   fourcc_code('Y', 'U', '1', '0')
+#endif
+
+#ifndef DRM_FORMAT_MOD_VENDOR_ARM
+#define DRM_FORMAT_MOD_VENDOR_ARM 0x08
+#endif
+
 #ifndef EGL_LINUX_DMA_BUF_EXT
 #define EGL_LINUX_DMA_BUF_EXT 0x3270
 #endif
@@ -874,10 +886,12 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
 {
   EGLImageKHR img;
   const GstVideoInfo *in_info = &in_info_dma->vinfo;
+  GstVideoFormat format = GST_VIDEO_INFO_FORMAT (in_info);
   guint32 fourcc;
-  guint64 modifier;
+  guint64 modifier = DRM_FORMAT_MOD_LINEAR;
   gint i;
   gboolean with_modifiers;
+  gboolean is_afbc;
 
   /* Explanation of array length:
    * - 6 plane independent values are at the start (width, height, format FourCC)
@@ -887,6 +901,7 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
    */
   guintptr attribs[41];         /* 6 + 10 * 3 + 4 + 1 */
   gint atti = 0;
+  gfloat stride_scale = 1.0f;
 
   if (!gst_egl_image_check_dmabuf_direct_with_dma_drm (context, in_info_dma,
           target))
@@ -899,6 +914,37 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
 
   if (!with_modifiers && modifier != DRM_FORMAT_MOD_LINEAR)
     return NULL;
+
+  /*
+   * DMA-DRM infos describe AFBC buffers with an ARM AFBC modifier and
+   * single-plane fourcc; require the ARM modifier so linear YUYV/NV20
+   * buffers are not misclassified as AFBC.
+   */
+  is_afbc = modifier != DRM_FORMAT_MOD_LINEAR &&
+      modifier != DRM_FORMAT_MOD_INVALID &&
+      (modifier >> 56) == DRM_FORMAT_MOD_VENDOR_ARM &&
+      (fourcc == DRM_FORMAT_YUV420_8BIT ||
+          fourcc == DRM_FORMAT_YUV420_10BIT ||
+          fourcc == DRM_FORMAT_NV20 || fourcc == DRM_FORMAT_YUYV);
+
+  if (is_afbc) {
+    /* Mali uses these formats instead */
+    if (format == GST_VIDEO_FORMAT_NV12)
+      stride_scale = 1.5;
+    else if (format == GST_VIDEO_FORMAT_NV12_10LE40)
+      stride_scale = 1.5;
+    else if (format == GST_VIDEO_FORMAT_NV16)
+      stride_scale = 2;
+    else if (fourcc == DRM_FORMAT_YUV420_8BIT)
+      stride_scale = 1.5;
+    else if (fourcc == DRM_FORMAT_YUV420_10BIT)
+      stride_scale = 1.5;
+    else if (fourcc == DRM_FORMAT_NV20
+        || fourcc == DRM_FORMAT_YUYV)
+      stride_scale = 2;
+
+    n_planes = 1;
+  }
 
   /* EGL DMABuf importation supports a maximum of 3 planes */
   if (G_UNLIKELY (n_planes > 3))
@@ -918,7 +964,7 @@ gst_egl_image_from_dmabuf_direct_target_with_dma_drm (GstGLContext * context,
     attribs[atti++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
     attribs[atti++] = offset[0];
     attribs[atti++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
-    attribs[atti++] = get_egl_stride (in_info, 0);
+    attribs[atti++] = get_egl_stride (in_info, 0) * stride_scale;
     if (with_modifiers && modifier != DRM_FORMAT_MOD_INVALID) {
       attribs[atti++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
       attribs[atti++] = modifier & 0xffffffff;

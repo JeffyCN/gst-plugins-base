@@ -163,6 +163,10 @@ struct _GstDecodeBin
   GMutex expose_lock;           /* Protects exposal and removal of groups */
   GstDecodeChain *decode_chain; /* Top level decode chain */
   guint nbpads;                 /* unique identifier for source pads */
+  guint nbpads_eos;             /* number of pads in EOS */
+  guint eos_seq;                /* incremented on flush/reset */
+  gboolean wait_on_eos;         /* wait EOS on other pads */
+  GCond eos_cond;               /* condition to block the pad in EOS */
 
   GMutex factories_lock;
   guint32 factories_cookie;     /* Cookie from last time when factories was updated */
@@ -224,6 +228,8 @@ struct _GstDecodeBinClass
 
   /* fired when the last group is drained */
   void (*drained) (GstElement * element);
+  /* emitted when an EOS is received */
+    gboolean (*wait_on_eos) (GstElement * element, guint eos_received);
 };
 
 /* signals */
@@ -236,6 +242,7 @@ enum
   SIGNAL_AUTOPLUG_SORT,
   SIGNAL_AUTOPLUG_QUERY,
   SIGNAL_DRAINED,
+  SIGNAL_WAIT_ON_EOS,
   LAST_SIGNAL
 };
 
@@ -858,6 +865,20 @@ gst_decode_bin_class_init (GstDecodeBinClass * klass)
       G_SIGNAL_RUN_LAST, G_STRUCT_OFFSET (GstDecodeBinClass, drained),
       NULL, NULL, NULL, G_TYPE_NONE, 0, G_TYPE_NONE);
 
+  /**
+   * GstDecodeBin::wait-on-eos
+   * @bin: The decodebin
+   * @nb_eos: the number of EOS received
+   *
+   * This signal is emitted once decodebin has received an EOS.
+   *
+   * Since: 1.20
+   */
+  gst_decode_bin_signals[SIGNAL_WAIT_ON_EOS] =
+      g_signal_new ("wait-on-eos", G_TYPE_FROM_CLASS (klass),
+      G_SIGNAL_RUN_LAST, G_STRUCT_OFFSET (GstDecodeBinClass, wait_on_eos),
+      NULL, NULL, NULL, G_TYPE_BOOLEAN, 1, G_TYPE_UINT);
+
   g_object_class_install_property (gobject_klass, PROP_CAPS,
       g_param_spec_boxed ("caps", "Caps", "The caps on which to stop decoding.",
           GST_TYPE_CAPS, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
@@ -1099,6 +1120,7 @@ gst_decode_bin_init (GstDecodeBin * decode_bin)
     gst_object_unref (pad);
   }
 
+  g_cond_init (&decode_bin->eos_cond);
   g_mutex_init (&decode_bin->expose_lock);
   decode_bin->decode_chain = NULL;
 
@@ -1165,6 +1187,7 @@ gst_decode_bin_finalize (GObject * object)
 
   decode_bin = GST_DECODE_BIN (object);
 
+  g_cond_clear (&decode_bin->eos_cond);
   g_mutex_clear (&decode_bin->expose_lock);
   g_mutex_clear (&decode_bin->dyn_lock);
   g_mutex_clear (&decode_bin->subtitle_lock);
@@ -4263,7 +4286,7 @@ beach:
 
   *drained = chain->drained;
 
-  if (*drained && !chain->parent)       /* only emit signal from top chain */
+  if (*drained)
     g_signal_emit (dbin, gst_decode_bin_signals[SIGNAL_DRAINED], 0, NULL);
 
   return handled;
@@ -4306,14 +4329,34 @@ gst_decode_pad_handle_eos (GstDecodePad * pad)
   }
 
   EXPOSE_LOCK (dbin);
-  if (dbin->decode_chain) {
-    drain_and_switch_chains (dbin->decode_chain, pad, &last_group, &drained,
-        &switched);
+  {
+    guint eos_seq = dbin->eos_seq;
 
-    if (switched) {
-      /* If we resulted in a group switch, expose what's needed */
-      if (gst_decode_chain_is_complete (dbin->decode_chain))
-        gst_decode_bin_expose (dbin);
+    dbin->nbpads_eos++;
+    dbin->wait_on_eos = FALSE;
+    if (!dbin->shutdown) {
+      g_signal_emit (G_OBJECT (dbin),
+          gst_decode_bin_signals[SIGNAL_WAIT_ON_EOS], 0, dbin->nbpads_eos,
+          &dbin->wait_on_eos);
+    }
+    g_cond_broadcast (&dbin->eos_cond);
+    GST_DEBUG_OBJECT (dbin, "dbin->nbpads_eos %u wait_on_eos %u",
+        dbin->nbpads_eos, dbin->wait_on_eos);
+
+    while (dbin->wait_on_eos && !dbin->shutdown && dbin->eos_seq == eos_seq)
+      g_cond_wait (&dbin->eos_cond, &dbin->expose_lock);
+
+    if (!dbin->shutdown && dbin->eos_seq == eos_seq && dbin->decode_chain) {
+      drain_and_switch_chains (dbin->decode_chain, pad, &last_group, &drained,
+          &switched);
+
+      if (switched) {
+        /* If we resulted in a group switch, expose what's needed */
+        if (gst_decode_chain_is_complete (dbin->decode_chain))
+          gst_decode_bin_expose (dbin);
+      }
+    } else if (dbin->eos_seq != eos_seq) {
+      last_group = FALSE;
     }
   }
   EXPOSE_UNLOCK (dbin);
@@ -5052,7 +5095,15 @@ source_pad_event_probe (GstPad * pad, GstPadProbeInfo * info,
 
   GST_LOG_OBJECT (pad, "event %s", GST_EVENT_TYPE_NAME (event));
 
-  if (GST_EVENT_TYPE (event) == GST_EVENT_EOS) {
+  if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START ||
+      GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_STOP) {
+    EXPOSE_LOCK (dpad->dbin);
+    dpad->dbin->nbpads_eos = 0;
+    dpad->dbin->eos_seq++;
+    dpad->dbin->wait_on_eos = FALSE;
+    g_cond_broadcast (&dpad->dbin->eos_cond);
+    EXPOSE_UNLOCK (dpad->dbin);
+  } else if (GST_EVENT_TYPE (event) == GST_EVENT_EOS) {
     GST_DEBUG_OBJECT (pad, "we received EOS");
 
     /* Check if all pads are drained.
@@ -5130,7 +5181,8 @@ out:
 static void
 gst_decode_pad_add_drained_check (GstDecodePad * dpad)
 {
-  gst_pad_add_probe (GST_PAD_CAST (dpad), GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+  gst_pad_add_probe (GST_PAD_CAST (dpad),
+      GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH,
       source_pad_event_probe, dpad, NULL);
 }
 
@@ -5456,6 +5508,9 @@ gst_decode_bin_change_state (GstElement * element, GstStateChange transition)
         gst_decode_chain_free (dbin->decode_chain);
         dbin->decode_chain = NULL;
       }
+      dbin->nbpads_eos = 0;
+      dbin->eos_seq++;
+      dbin->wait_on_eos = FALSE;
       EXPOSE_UNLOCK (dbin);
       DYN_LOCK (dbin);
       GST_LOG_OBJECT (dbin, "clearing shutdown flag");
@@ -5482,6 +5537,13 @@ gst_decode_bin_change_state (GstElement * element, GstStateChange transition)
       dbin->shutdown = TRUE;
       unblock_pads (dbin);
       DYN_UNLOCK (dbin);
+
+      EXPOSE_LOCK (dbin);
+      dbin->nbpads_eos = 0;
+      dbin->eos_seq++;
+      dbin->wait_on_eos = FALSE;
+      g_cond_broadcast (&dbin->eos_cond);
+      EXPOSE_UNLOCK (dbin);
 
       /* Make sure we don't have cleanup races where
        * we might be trying to deactivate pads (in the cleanup thread)

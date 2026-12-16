@@ -314,6 +314,9 @@ struct _GstSourceGroup
   GstElement *video_sink;
   GstElement *text_sink;
 
+  /* Avoid multiple about to finish handling */
+  gboolean pending_about_to_finish;
+
   /* uridecodebins for uri and subtitle uri */
   GstElement *uridecodebin;
   GstElement *suburidecodebin;
@@ -329,6 +332,7 @@ struct _GstSourceGroup
   gulong notify_source_id;
   gulong source_setup_id;
   gulong drained_id;
+  gulong wait_on_eos_id;
   gulong autoplug_factories_id;
   gulong autoplug_select_id;
   gulong autoplug_continue_id;
@@ -3269,6 +3273,14 @@ _uridecodebin_event_probe (GstPad * pad, GstPadProbeInfo * info, gpointer udata)
     }
   }
 
+  if (!suburidecodebin &&
+      (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START ||
+          GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_STOP)) {
+    GST_SOURCE_GROUP_LOCK (group);
+    group->pending_about_to_finish = FALSE;
+    GST_SOURCE_GROUP_UNLOCK (group);
+  }
+
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_STREAM_START:{
       guint group_id;
@@ -3585,7 +3597,8 @@ pad_added_cb (GstElement * decodebin, GstPad * pad, GstSourceGroup * group)
   GST_SOURCE_GROUP_UNLOCK (group);
 
   group_id_probe_handler =
-      gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+      gst_pad_add_probe (pad,
+      GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH,
       _uridecodebin_event_probe, group, NULL);
   g_object_set_data (G_OBJECT (pad), "playbin.event_probe_id",
       ULONG_TO_POINTER (group_id_probe_handler));
@@ -3936,6 +3949,16 @@ drained_cb (GstElement * decodebin, GstSourceGroup * group)
 
   GST_DEBUG_OBJECT (playbin, "about to finish in group %p", group);
 
+  GST_SOURCE_GROUP_LOCK (group);
+  if (group->pending_about_to_finish) {
+    GST_DEBUG_OBJECT (playbin,
+        "Pending about to finish for group uri %s, do not handle.", group->uri);
+    GST_SOURCE_GROUP_UNLOCK (group);
+    return;
+  }
+  group->pending_about_to_finish = TRUE;
+  GST_SOURCE_GROUP_UNLOCK (group);
+
   /* after this call, we should have a next group to activate or we EOS */
   g_signal_emit (G_OBJECT (playbin),
       gst_play_bin_signals[SIGNAL_ABOUT_TO_FINISH], 0, NULL);
@@ -3943,6 +3966,35 @@ drained_cb (GstElement * decodebin, GstSourceGroup * group)
   /* now activate the next group. If the app did not set a uri, this will
    * fail and we can do EOS */
   setup_next_source (playbin, GST_STATE_PAUSED);
+}
+
+static gboolean
+wait_on_eos_cb (GstElement * decodebin, guint eos_received,
+    GstSourceGroup * group)
+{
+  GstPlayBin *playbin = group->playbin;
+  int i;
+  guint active_pads = 0;
+
+  GST_SOURCE_GROUP_LOCK (group);
+  for (i = 0; i < PLAYBIN_STREAM_LAST; i++) {
+    GstSourceCombine *combine = &group->combiner[i];
+    /* External suburi runs in its own suburidecodebin, not this decodebin. */
+    if (i == PLAYBIN_STREAM_TEXT && group->suburidecodebin != NULL)
+      continue;
+    if (combine->has_active_pad)
+      active_pads++;
+  }
+  GST_SOURCE_GROUP_UNLOCK (group);
+
+  GST_DEBUG_OBJECT (playbin,
+      "%d eos received in group with uri %s, active pads %d", eos_received,
+      group->uri, active_pads);
+
+  if (eos_received < active_pads)
+    return TRUE;
+
+  return FALSE;
 }
 
 /* Like gst_element_factory_can_sink_any_caps() but doesn't
@@ -5402,6 +5454,10 @@ activate_group (GstPlayBin * playbin, GstSourceGroup * group, GstState target)
   group->drained_id =
       g_signal_connect (uridecodebin, "drained", G_CALLBACK (drained_cb),
       group);
+  /* is called when the uridecodebin received an EOS */
+  group->wait_on_eos_id =
+      g_signal_connect (uridecodebin, "wait-on-eos",
+      G_CALLBACK (wait_on_eos_cb), group);
 
   /* will be called when a new media type is found. We return a list of decoders
    * including sinks for decodebin to try */
@@ -5506,6 +5562,7 @@ activate_group (GstPlayBin * playbin, GstSourceGroup * group, GstState target)
   /* allow state changes of the playbin affect the group elements now */
   group_set_locked_state_unlocked (playbin, group, FALSE);
   group->active = TRUE;
+  group->pending_about_to_finish = FALSE;
   GST_SOURCE_GROUP_UNLOCK (group);
 
   return state_ret;
@@ -5574,6 +5631,7 @@ error_cleanup:
       REMOVE_SIGNAL (group->uridecodebin, group->notify_source_id);
       REMOVE_SIGNAL (group->uridecodebin, group->source_setup_id);
       REMOVE_SIGNAL (group->uridecodebin, group->drained_id);
+      REMOVE_SIGNAL (group->uridecodebin, group->wait_on_eos_id);
       REMOVE_SIGNAL (group->uridecodebin, group->autoplug_factories_id);
       REMOVE_SIGNAL (group->uridecodebin, group->autoplug_select_id);
       REMOVE_SIGNAL (group->uridecodebin, group->autoplug_continue_id);
@@ -5663,6 +5721,7 @@ deactivate_group (GstPlayBin * playbin, GstSourceGroup * group)
     REMOVE_SIGNAL (group->uridecodebin, group->notify_source_id);
     REMOVE_SIGNAL (group->uridecodebin, group->source_setup_id);
     REMOVE_SIGNAL (group->uridecodebin, group->drained_id);
+    REMOVE_SIGNAL (group->uridecodebin, group->wait_on_eos_id);
     REMOVE_SIGNAL (group->uridecodebin, group->autoplug_factories_id);
     REMOVE_SIGNAL (group->uridecodebin, group->autoplug_select_id);
     REMOVE_SIGNAL (group->uridecodebin, group->autoplug_continue_id);
